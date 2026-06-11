@@ -1,0 +1,10 @@
+services:
+  deepseek-proxy:
+    build: .
+    container_name: deepseek-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9000:8080"
+    environment:
+      - PORT=8080
+      - HOST=0.0.0.0
