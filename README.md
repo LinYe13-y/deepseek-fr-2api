@@ -91,7 +91,7 @@ vercel --prod
 ```bash
 # 测试
 curl https://your-project.vercel.app/health
-# → {"status":"ok","proxy":null}
+# → {"status":"ok","proxy_configured":false}
 
 curl https://your-project.vercel.app/v1/models
 # → {"object":"list","data":[...]}
@@ -283,7 +283,7 @@ data: [DONE]
 ### `GET /health`
 
 ```json
-{"status": "ok", "proxy": null}
+{"status": "ok", "proxy_configured": false}
 ```
 
 ---
@@ -397,7 +397,23 @@ deepseek.fr 会检查访问 IP 的地理位置。非美国 IP 会被拒绝或重
 
 ### Q: 需要 API Key 吗？
 
-不需要。填任意字符串即可，兼容 OpenAI SDK 的格式要求。
+默认不需要（填任意字符串即可，兼容 OpenAI SDK 的格式要求）。
+
+**但公网部署强烈建议开启鉴权**，否则任何人拿到你的地址都能免费调用、滥用上游。设置环境变量 `API_KEYS`（多个用逗号分隔）即可开启：
+
+```bash
+API_KEYS=sk-your-secret-key python main.py
+```
+
+开启后，请求必须携带 `Authorization: Bearer sk-your-secret-key`（OpenAI SDK 的 `api_key` 参数即会带上）。未设置 `API_KEYS` 时保持原有的免鉴权行为，向后兼容。
+
+### Q: 如何配置 CORS（浏览器直连）？
+
+默认不返回任何 CORS 头。若需要浏览器前端直连，设置 `CORS_ALLOW_ORIGINS` 为具体来源（逗号分隔），**不要使用 `*`**：
+
+```bash
+CORS_ALLOW_ORIGINS=https://chat.example.com python main.py
+```
 
 ### Q: 支持多轮对话吗？
 

@@ -21,8 +21,12 @@ import asyncio
 from typing import Optional, AsyncGenerator
 from contextlib import asynccontextmanager
 
+import hmac
+
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -41,6 +45,21 @@ MODEL_MAP = {
 }
 
 PROXY_URL: Optional[str] = os.environ.get("PROXY_URL") or os.environ.get("HTTP_PROXY") or None
+
+
+def _load_api_keys() -> set[str]:
+    """从环境变量读取允许的 API keys（逗号分隔）。未设置则表示不启用鉴权。"""
+    raw = os.environ.get("API_KEYS") or os.environ.get("API_KEY") or ""
+    return {k.strip() for k in raw.split(",") if k.strip()}
+
+
+# 允许的 API keys。为空时保持向后兼容（不鉴权）。
+API_KEYS: set[str] = _load_api_keys()
+
+# CORS 允许的来源（逗号分隔）。默认不添加任何 CORS 头，避免过度放开。
+CORS_ALLOW_ORIGINS: list[str] = [
+    o.strip() for o in os.environ.get("CORS_ALLOW_ORIGINS", "").split(",") if o.strip()
+]
 
 # =============================================================================
 # HTTP 客户端
@@ -357,7 +376,8 @@ ds_client = DeepSeekClient(proxy=PROXY_URL)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print(f"[DeepSeek Proxy] Starting with proxy={PROXY_URL}")
+    print(f"[DeepSeek Proxy] Starting (proxy configured: {bool(PROXY_URL)}, "
+          f"auth enabled: {bool(API_KEYS)})")
     yield
     await ds_client.close()
     print("[DeepSeek Proxy] Shut down.")
@@ -368,6 +388,36 @@ app = FastAPI(
     version="1.1.0",
     lifespan=lifespan,
 )
+
+if CORS_ALLOW_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ALLOW_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+# ---------------------------------------------------------------------------
+# 鉴权
+# ---------------------------------------------------------------------------
+
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+async def require_api_key(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+) -> None:
+    """校验 Authorization: Bearer <key>。未配置 API_KEYS 时跳过鉴权（向后兼容）。"""
+    if not API_KEYS:
+        return
+    token = credentials.credentials if credentials else None
+    if not token or not any(hmac.compare_digest(token, k) for k in API_KEYS):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 # ---------------------------------------------------------------------------
 # 请求/响应模型
@@ -525,7 +575,7 @@ def try_parse_tool_calls(text: str) -> tuple[str, Optional[list[dict]]]:
 # 端点
 # ---------------------------------------------------------------------------
 
-@app.get("/v1/models")
+@app.get("/v1/models", dependencies=[Depends(require_api_key)])
 async def list_models():
     """列出可用模型。"""
     models = [
@@ -537,7 +587,7 @@ async def list_models():
     return {"object": "list", "data": models}
 
 
-@app.post("/v1/chat/completions")
+@app.post("/v1/chat/completions", dependencies=[Depends(require_api_key)])
 async def chat_completions(request: ChatCompletionRequest):
     """OpenAI 兼容的聊天补全端点。"""
     if not request.messages:
@@ -621,9 +671,10 @@ async def chat_completions(request: ChatCompletionRequest):
 
                 yield "data: [DONE]\n\n"
             except Exception as e:
+                print(f"[DeepSeek Proxy] stream error: {e!r}")
                 error_payload = {
                     "error": {
-                        "message": str(e),
+                        "message": "Upstream request failed. Retry in a few seconds.",
                         "type": "internal_error",
                     }
                 }
@@ -652,7 +703,7 @@ async def chat_completions(request: ChatCompletionRequest):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "proxy": PROXY_URL}
+    return {"status": "ok", "proxy_configured": bool(PROXY_URL)}
 
 
 # =============================================================================
