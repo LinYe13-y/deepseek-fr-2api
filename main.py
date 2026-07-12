@@ -13,17 +13,18 @@ DeepSeek.fr OpenAI-Compatible API Proxy
     PROXY_URL=http://127.0.0.1:7890 uv run python main.py
 """
 
-import os
-import uuid
-import time
-import json
 import asyncio
-from typing import Optional, AsyncGenerator
+import json
+import logging
+import os
+import time
+import uuid
 from contextlib import asynccontextmanager
+from typing import AsyncGenerator, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 # =============================================================================
@@ -41,6 +42,40 @@ MODEL_MAP = {
 }
 
 PROXY_URL: Optional[str] = os.environ.get("PROXY_URL") or os.environ.get("HTTP_PROXY") or None
+logger = logging.getLogger(__name__)
+
+
+class UpstreamError(RuntimeError):
+    def __init__(self, message: str, error_type: str = "upstream_error"):
+        super().__init__(message)
+        self.error_type = error_type
+
+
+def error_details(exc: Exception) -> tuple[int, dict]:
+    if isinstance(exc, UpstreamError):
+        return 502, {"error": {"message": str(exc), "type": exc.error_type}}
+    if isinstance(exc, httpx.TimeoutException):
+        return 504, {
+            "error": {
+                "message": "deepseek.fr timed out while processing the request",
+                "type": "upstream_timeout",
+            }
+        }
+    if isinstance(exc, httpx.RequestError):
+        return 502, {
+            "error": {
+                "message": "Unable to connect to deepseek.fr",
+                "type": "upstream_connection_error",
+            }
+        }
+
+    logger.exception("Unexpected chat completion error", exc_info=exc)
+    return 500, {
+        "error": {
+            "message": "Internal server error",
+            "type": "internal_error",
+        }
+    }
 
 # =============================================================================
 # HTTP 客户端
@@ -66,6 +101,85 @@ class DeepSeekClient:
             )
         return self._client
 
+    @staticmethod
+    def _check_response(response: httpx.Response, operation: str) -> None:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise UpstreamError(
+                f"deepseek.fr {operation} returned HTTP {response.status_code}",
+                "upstream_http_error",
+            ) from exc
+
+    @staticmethod
+    def _parse_json_response(response: httpx.Response, operation: str) -> dict:
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise UpstreamError(
+                f"deepseek.fr {operation} returned invalid JSON",
+                "upstream_invalid_response",
+            ) from exc
+        if not isinstance(data, dict):
+            raise UpstreamError(
+                f"deepseek.fr {operation} returned an unexpected response",
+                "upstream_invalid_response",
+            )
+        return data
+
+    @staticmethod
+    def _parse_sse_payload(data: str) -> str:
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise UpstreamError(
+                "deepseek.fr stream returned invalid JSON",
+                "upstream_invalid_response",
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise UpstreamError(
+                "deepseek.fr stream returned an unexpected payload",
+                "upstream_invalid_response",
+            )
+
+        if parsed.get("error") or parsed.get("success") is False:
+            error = parsed.get("error") or parsed.get("data")
+            if isinstance(error, dict):
+                message = error.get("message") or error.get("code")
+            else:
+                message = error
+            suffix = f": {message}" if message else ""
+            raise UpstreamError(
+                f"deepseek.fr stream reported an error{suffix}",
+                "upstream_stream_error",
+            )
+
+        delta = parsed.get("delta", "")
+        if not isinstance(delta, str):
+            raise UpstreamError(
+                "deepseek.fr stream returned a non-text delta",
+                "upstream_invalid_response",
+            )
+        return delta
+
+    @staticmethod
+    async def _iter_sse_data(
+        response: httpx.Response,
+    ) -> AsyncGenerator[str, None]:
+        data_lines: list[str] = []
+        async for line in response.aiter_lines():
+            if line:
+                if line.startswith("data:"):
+                    value = line[5:]
+                    data_lines.append(value[1:] if value.startswith(" ") else value)
+                continue
+            if data_lines:
+                yield "\n".join(data_lines)
+                data_lines = []
+        if data_lines:
+            yield "\n".join(data_lines)
+
     async def _ensure_cookie(self) -> None:
         client = await self._get_client()
         resp = await client.get(
@@ -80,7 +194,7 @@ class DeepSeekClient:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        resp.raise_for_status()
+        self._check_response(resp, "session request")
 
     async def _refresh_nonce(self, bot_id: str) -> str:
         client = await self._get_client()
@@ -98,16 +212,27 @@ class DeepSeekClient:
                 "Referer": BASE_URL + "/",
             },
         )
-        resp.raise_for_status()
-        data = resp.json()
+        self._check_response(resp, "nonce request")
+        data = self._parse_json_response(resp, "nonce request")
         if not data.get("success"):
-            raise RuntimeError(f"Nonce refresh failed: {data}")
-        return data["data"]["nonce"]
+            raise UpstreamError(
+                "deepseek.fr rejected the nonce request",
+                "upstream_auth_error",
+            )
+        payload = data.get("data")
+        nonce = payload.get("nonce") if isinstance(payload, dict) else None
+        if not isinstance(nonce, str) or not nonce:
+            raise UpstreamError(
+                "deepseek.fr nonce response did not include a nonce",
+                "upstream_invalid_response",
+            )
+        return nonce
 
     async def _cache_message(
         self, message: str, nonce: str, bot_id: str,
         session_id: str, conversation_uuid: str,
-    ) -> str:
+        retry_nonce: bool = True,
+    ) -> tuple[str, str]:
         client = await self._get_client()
         resp = await client.post(
             AJAX_URL,
@@ -130,16 +255,38 @@ class DeepSeekClient:
                 "Referer": BASE_URL + "/",
             },
         )
-        resp.raise_for_status()
-        data = resp.json()
+        self._check_response(resp, "message cache request")
+        data = self._parse_json_response(resp, "message cache request")
         if not data.get("success"):
-            if data.get("data", {}).get("code") == "nonce_failure_cache_sse":
+            payload = data.get("data")
+            code = payload.get("code") if isinstance(payload, dict) else None
+            if code == "nonce_failure_cache_sse" and retry_nonce:
                 new_nonce = await self._refresh_nonce(bot_id)
                 return await self._cache_message(
-                    message, new_nonce, bot_id, session_id, conversation_uuid
+                    message,
+                    new_nonce,
+                    bot_id,
+                    session_id,
+                    conversation_uuid,
+                    retry_nonce=False,
                 )
-            raise RuntimeError(f"Cache message failed: {data}")
-        return data["data"]["cache_key"]
+            if code == "nonce_failure_cache_sse":
+                raise UpstreamError(
+                    "deepseek.fr rejected the refreshed nonce",
+                    "upstream_auth_error",
+                )
+            raise UpstreamError(
+                "deepseek.fr rejected the message cache request",
+                "upstream_error",
+            )
+        payload = data.get("data")
+        cache_key = payload.get("cache_key") if isinstance(payload, dict) else None
+        if not isinstance(cache_key, str) or not cache_key:
+            raise UpstreamError(
+                "deepseek.fr cache response did not include a cache key",
+                "upstream_invalid_response",
+            )
+        return cache_key, nonce
 
     async def chat_stream(
         self, message: str, model: str,
@@ -158,7 +305,7 @@ class DeepSeekClient:
         async with self._lock:
             await self._ensure_cookie()
             nonce = await self._refresh_nonce(bot_id)
-            cache_key = await self._cache_message(
+            cache_key, nonce = await self._cache_message(
                 message, nonce, bot_id, session_id, conversation_uuid
             )
 
@@ -176,7 +323,6 @@ class DeepSeekClient:
 
         client = await self._get_client()
         created = int(time.time())
-        buffer = ""
         full_text = ""
 
         async with client.stream(
@@ -192,39 +338,32 @@ class DeepSeekClient:
             },
             timeout=httpx.Timeout(60.0, connect=10.0),
         ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_text():
-                buffer += chunk
-                while "\n\n" in buffer:
-                    event, buffer = buffer.split("\n\n", 1)
-                    lines = event.strip().split("\n")
-                    data_lines = [l[6:] for l in lines if l.startswith("data: ")]
-                    if not data_lines:
-                        continue
-                    data = "\n".join(data_lines)
-                    if data == "[DONE]":
-                        continue
-                    try:
-                        parsed = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
+            self._check_response(response, "stream request")
+            async for data in self._iter_sse_data(response):
+                if data == "[DONE]":
+                    break
+                delta = self._parse_sse_payload(data)
+                if delta:
+                    full_text += delta
+                    yield {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": delta},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
 
-                    delta = parsed.get("delta", "")
-                    if delta:
-                        full_text += delta
-                        yield {
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": delta},
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
+        if not full_text.strip():
+            raise UpstreamError(
+                "deepseek.fr returned an empty response; retry in a few seconds",
+                "upstream_empty_response",
+            )
 
         # 结束标记
         yield {
@@ -256,7 +395,7 @@ class DeepSeekClient:
         async with self._lock:
             await self._ensure_cookie()
             nonce = await self._refresh_nonce(bot_id)
-            cache_key = await self._cache_message(
+            cache_key, nonce = await self._cache_message(
                 message, nonce, bot_id, session_id, conversation_uuid
             )
 
@@ -274,7 +413,6 @@ class DeepSeekClient:
 
         client = await self._get_client()
         full_text = ""
-        buffer = ""
 
         async with client.stream(
             "GET", sse_url,
@@ -289,30 +427,17 @@ class DeepSeekClient:
             },
             timeout=httpx.Timeout(60.0, connect=10.0),
         ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_text():
-                buffer += chunk
-                while "\n\n" in buffer:
-                    event, buffer = buffer.split("\n\n", 1)
-                    lines = event.strip().split("\n")
-                    data_lines = [l[6:] for l in lines if l.startswith("data: ")]
-                    if not data_lines:
-                        continue
-                    data = "\n".join(data_lines)
-                    if data == "[DONE]":
-                        break
-                    try:
-                        parsed = json.loads(data)
-                        full_text += parsed.get("delta", "")
-                    except json.JSONDecodeError:
-                        continue
+            self._check_response(response, "stream request")
+            async for data in self._iter_sse_data(response):
+                if data == "[DONE]":
+                    break
+                full_text += self._parse_sse_payload(data)
 
         # 空响应检测：deepseek.fr 偶发限流/故障会返回空流
         if not full_text.strip():
-            raise RuntimeError(
-                "deepseek.fr returned empty response — "
-                "the upstream server may be rate-limiting, overloaded, or the "
-                "session/nonce expired. Retry in a few seconds."
+            raise UpstreamError(
+                "deepseek.fr returned an empty response; retry in a few seconds",
+                "upstream_empty_response",
             )
 
         # 估算 token 数 (粗略: 1 token ≈ 4 字符)
@@ -368,6 +493,25 @@ app = FastAPI(
     version="1.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(UpstreamError)
+async def handle_upstream_error(_request: Request, exc: UpstreamError):
+    status_code, payload = error_details(exc)
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@app.exception_handler(httpx.TimeoutException)
+async def handle_upstream_timeout(_request: Request, exc: httpx.TimeoutException):
+    status_code, payload = error_details(exc)
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+@app.exception_handler(httpx.RequestError)
+async def handle_upstream_connection_error(_request: Request, exc: httpx.RequestError):
+    status_code, payload = error_details(exc)
+    return JSONResponse(status_code=status_code, content=payload)
+
 
 # ---------------------------------------------------------------------------
 # 请求/响应模型
@@ -516,6 +660,7 @@ def try_parse_tool_calls(text: str) -> tuple[str, Optional[list[dict]]]:
                 remaining = remaining.replace("```json", "").replace("```", "").strip()
                 return remaining, tool_calls
         except (json.JSONDecodeError, KeyError, TypeError):
+            logger.debug("Ignoring malformed tool-call candidate", exc_info=True)
             continue
 
     return text, None
@@ -547,6 +692,8 @@ async def chat_completions(request: ChatCompletionRequest):
     has_user = any(msg.role == "user" for msg in request.messages)
     if not has_user:
         raise HTTPException(status_code=400, detail="At least one user message is required")
+    if request.model not in MODEL_MAP:
+        raise HTTPException(status_code=400, detail=f"Unknown model: {request.model}")
 
     # 构建完整 prompt（包含 system + history + user）
     prompt = build_prompt(request.messages)
@@ -566,37 +713,16 @@ async def chat_completions(request: ChatCompletionRequest):
 
                 # 后处理：检测流式输出中是否包含 tool_calls JSON
                 full_text = ""
-                content_chunks_received = False
                 for ch in all_chunks:
                     delta = ch.get("choices", [{}])[0].get("delta", {})
                     text = delta.get("content", "")
-                    if text:
-                        content_chunks_received = True
                     full_text += text
-
-                # 空响应检测：deepseek.fr 偶发限流/故障会返回空流
-                if not content_chunks_received and not full_text.strip():
-                    error_payload = {
-                        "error": {
-                            "message": (
-                                "deepseek.fr returned empty response — "
-                                "the upstream server may be rate-limiting, "
-                                "overloaded, or the session/nonce expired. "
-                                "Retry in a few seconds."
-                            ),
-                            "type": "upstream_empty_response",
-                        }
-                    }
-                    yield f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n"
-                    yield "data: [DONE]\n\n"
-                    return
 
                 remaining, tool_calls = try_parse_tool_calls(full_text)
                 if tool_calls:
                     # 替换最后一个 finish chunk，添加 tool_calls
                     # 找到最后一个 chunk（finish_reason=stop 的那个）
                     if all_chunks:
-                        last_idx = len(all_chunks) - 1
                         # 移除之前已经 yield 的最后一个 chunk，重新 yield 带 tool_calls 的版本
                         # 但 SSE 已经发送了，无法撤回。所以只能在最后追加一个修正 chunk。
                         # OpenAI 规范中，tool_calls 在流式模式下也是分 chunk 的。
@@ -620,14 +746,11 @@ async def chat_completions(request: ChatCompletionRequest):
                         yield f"data: {json.dumps(fix_chunk, ensure_ascii=False)}\n\n"
 
                 yield "data: [DONE]\n\n"
-            except Exception as e:
-                error_payload = {
-                    "error": {
-                        "message": str(e),
-                        "type": "internal_error",
-                    }
-                }
-                yield f"data: {json.dumps(error_payload)}\n\n"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _, error_payload = error_details(exc)
+                yield f"data: {json.dumps(error_payload, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
         return StreamingResponse(
