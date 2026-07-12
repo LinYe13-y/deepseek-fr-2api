@@ -42,6 +42,69 @@ MODEL_MAP = {
 
 PROXY_URL: Optional[str] = os.environ.get("PROXY_URL") or os.environ.get("HTTP_PROXY") or None
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+REFERER = BASE_URL + "/"
+
+# deepseek.fr 偶发限流/故障会返回空流
+EMPTY_RESPONSE_MESSAGE = (
+    "deepseek.fr returned empty response — "
+    "the upstream server may be rate-limiting, overloaded, or the "
+    "session/nonce expired. Retry in a few seconds."
+)
+
+# =============================================================================
+# HTTP 辅助
+# =============================================================================
+
+def _html_headers() -> dict:
+    """请求 HTML 页面（用于获取 cookie）的请求头。"""
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+
+def _ajax_headers() -> dict:
+    """admin-ajax XHR 请求头。"""
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": REFERER,
+    }
+
+
+def _sse_headers() -> dict:
+    """SSE 流式请求头。"""
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/event-stream",
+        "Referer": REFERER,
+    }
+
+
+def _build_sse_url(
+    cache_key: str, bot_id: str, session_id: str,
+    conversation_uuid: str, post_id: str, nonce: str,
+) -> str:
+    """构建 aipkit 前端聊天流的 SSE URL。"""
+    ts = int(time.time() * 1000)
+    return (
+        f"{AJAX_URL}?action=aipkit_frontend_chat_stream"
+        f"&cache_key={cache_key}"
+        f"&bot_id={bot_id}"
+        f"&session_id={session_id}"
+        f"&conversation_uuid={conversation_uuid}"
+        f"&post_id={post_id}"
+        f"&_ts={ts}"
+        f"&_ajax_nonce={nonce}"
+    )
+
 # =============================================================================
 # HTTP 客户端
 # =============================================================================
@@ -68,18 +131,7 @@ class DeepSeekClient:
 
     async def _ensure_cookie(self) -> None:
         client = await self._get_client()
-        resp = await client.get(
-            BASE_URL,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
+        resp = await client.get(BASE_URL, headers=_html_headers())
         resp.raise_for_status()
 
     async def _refresh_nonce(self, bot_id: str) -> str:
@@ -87,16 +139,7 @@ class DeepSeekClient:
         resp = await client.post(
             AJAX_URL,
             data={"action": "aipkit_get_frontend_chat_nonce", "bot_id": bot_id},
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "application/json, text/javascript, */*; q=0.01",
-                "X-Requested-With": "XMLHttpRequest",
-                "Referer": BASE_URL + "/",
-            },
+            headers=_ajax_headers(),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -119,16 +162,7 @@ class DeepSeekClient:
                 "session_id": session_id,
                 "conversation_uuid": conversation_uuid,
             },
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "application/json, text/javascript, */*; q=0.01",
-                "X-Requested-With": "XMLHttpRequest",
-                "Referer": BASE_URL + "/",
-            },
+            headers=_ajax_headers(),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -141,10 +175,8 @@ class DeepSeekClient:
             raise RuntimeError(f"Cache message failed: {data}")
         return data["data"]["cache_key"]
 
-    async def chat_stream(
-        self, message: str, model: str,
-    ) -> AsyncGenerator[dict, None]:
-        """流式聊天，生成 OpenAI 兼容的 chunk 字典。"""
+    async def _prepare_sse_url(self, message: str, model: str) -> str:
+        """校验模型、建立会话并返回聊天流的 SSE URL。"""
         mapped = MODEL_MAP.get(model)
         if not mapped:
             raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
@@ -153,7 +185,6 @@ class DeepSeekClient:
         post_id = mapped["post_id"]
         session_id = str(uuid.uuid4())
         conversation_uuid = str(uuid.uuid4())
-        completion_id = f"chatcmpl-{conversation_uuid}"
 
         async with self._lock:
             await self._ensure_cookie()
@@ -162,34 +193,17 @@ class DeepSeekClient:
                 message, nonce, bot_id, session_id, conversation_uuid
             )
 
-        ts = int(time.time() * 1000)
-        sse_url = (
-            f"{AJAX_URL}?action=aipkit_frontend_chat_stream"
-            f"&cache_key={cache_key}"
-            f"&bot_id={bot_id}"
-            f"&session_id={session_id}"
-            f"&conversation_uuid={conversation_uuid}"
-            f"&post_id={post_id}"
-            f"&_ts={ts}"
-            f"&_ajax_nonce={nonce}"
+        return _build_sse_url(
+            cache_key, bot_id, session_id, conversation_uuid, post_id, nonce
         )
 
+    async def _stream_deltas(self, sse_url: str) -> AsyncGenerator[str, None]:
+        """连接 SSE 流并逐个 yield 非空的 delta 文本片段。"""
         client = await self._get_client()
-        created = int(time.time())
         buffer = ""
-        full_text = ""
-
         async with client.stream(
             "GET", sse_url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/event-stream",
-                "Referer": BASE_URL + "/",
-            },
+            headers=_sse_headers(),
             timeout=httpx.Timeout(60.0, connect=10.0),
         ) as response:
             response.raise_for_status()
@@ -203,28 +217,37 @@ class DeepSeekClient:
                         continue
                     data = "\n".join(data_lines)
                     if data == "[DONE]":
-                        continue
+                        return
                     try:
                         parsed = json.loads(data)
                     except json.JSONDecodeError:
                         continue
-
                     delta = parsed.get("delta", "")
                     if delta:
-                        full_text += delta
-                        yield {
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"content": delta},
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
+                        yield delta
+
+    async def chat_stream(
+        self, message: str, model: str,
+    ) -> AsyncGenerator[dict, None]:
+        """流式聊天，生成 OpenAI 兼容的 chunk 字典。"""
+        completion_id = f"chatcmpl-{uuid.uuid4()}"
+        sse_url = await self._prepare_sse_url(message, model)
+        created = int(time.time())
+
+        async for delta in self._stream_deltas(sse_url):
+            yield {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": delta},
+                        "finish_reason": None,
+                    }
+                ],
+            }
 
         # 结束标记
         yield {
@@ -243,77 +266,16 @@ class DeepSeekClient:
 
     async def chat_non_stream(self, message: str, model: str) -> dict:
         """非流式聊天，返回完整的 OpenAI 兼容响应。"""
-        mapped = MODEL_MAP.get(model)
-        if not mapped:
-            raise HTTPException(status_code=400, detail=f"Unknown model: {model}")
+        completion_id = f"chatcmpl-{uuid.uuid4()}"
+        sse_url = await self._prepare_sse_url(message, model)
 
-        bot_id = mapped["bot_id"]
-        post_id = mapped["post_id"]
-        session_id = str(uuid.uuid4())
-        conversation_uuid = str(uuid.uuid4())
-        completion_id = f"chatcmpl-{conversation_uuid}"
-
-        async with self._lock:
-            await self._ensure_cookie()
-            nonce = await self._refresh_nonce(bot_id)
-            cache_key = await self._cache_message(
-                message, nonce, bot_id, session_id, conversation_uuid
-            )
-
-        ts = int(time.time() * 1000)
-        sse_url = (
-            f"{AJAX_URL}?action=aipkit_frontend_chat_stream"
-            f"&cache_key={cache_key}"
-            f"&bot_id={bot_id}"
-            f"&session_id={session_id}"
-            f"&conversation_uuid={conversation_uuid}"
-            f"&post_id={post_id}"
-            f"&_ts={ts}"
-            f"&_ajax_nonce={nonce}"
-        )
-
-        client = await self._get_client()
         full_text = ""
-        buffer = ""
-
-        async with client.stream(
-            "GET", sse_url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/event-stream",
-                "Referer": BASE_URL + "/",
-            },
-            timeout=httpx.Timeout(60.0, connect=10.0),
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_text():
-                buffer += chunk
-                while "\n\n" in buffer:
-                    event, buffer = buffer.split("\n\n", 1)
-                    lines = event.strip().split("\n")
-                    data_lines = [l[6:] for l in lines if l.startswith("data: ")]
-                    if not data_lines:
-                        continue
-                    data = "\n".join(data_lines)
-                    if data == "[DONE]":
-                        break
-                    try:
-                        parsed = json.loads(data)
-                        full_text += parsed.get("delta", "")
-                    except json.JSONDecodeError:
-                        continue
+        async for delta in self._stream_deltas(sse_url):
+            full_text += delta
 
         # 空响应检测：deepseek.fr 偶发限流/故障会返回空流
         if not full_text.strip():
-            raise RuntimeError(
-                "deepseek.fr returned empty response — "
-                "the upstream server may be rate-limiting, overloaded, or the "
-                "session/nonce expired. Retry in a few seconds."
-            )
+            raise RuntimeError(EMPTY_RESPONSE_MESSAGE)
 
         # 估算 token 数 (粗略: 1 token ≈ 4 字符)
         prompt_len = len(message)
@@ -578,12 +540,7 @@ async def chat_completions(request: ChatCompletionRequest):
                 if not content_chunks_received and not full_text.strip():
                     error_payload = {
                         "error": {
-                            "message": (
-                                "deepseek.fr returned empty response — "
-                                "the upstream server may be rate-limiting, "
-                                "overloaded, or the session/nonce expired. "
-                                "Retry in a few seconds."
-                            ),
+                            "message": EMPTY_RESPONSE_MESSAGE,
                             "type": "upstream_empty_response",
                         }
                     }
